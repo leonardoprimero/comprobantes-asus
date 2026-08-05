@@ -1,0 +1,48 @@
+[Unit]
+Description=Comprobantes OCR — sesión de Claude
+Documentation=file:/opt/comprobantes-asus/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# Its own account, with its own home. This is the important part of the file.
+# The bot's ~/.claude is separate from the personal one, so a CLAUDE.md, an
+# output style, a set of skills or a memory protocol installed for day-to-day
+# work cannot end up inside a receipt extraction -- where it would be paid for
+# on every single one, and where a persona would eventually wrap the JSON in a
+# friendly sentence and break the parser at three in the morning.
+User=comprobantes
+Group=comprobantes
+Environment=HOME=/var/lib/comprobantes-asus
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+
+WorkingDirectory=/opt/comprobantes-asus
+EnvironmentFile=/etc/comprobantes-asus.env
+
+ExecStart=/opt/comprobantes-asus/.venv/bin/uvicorn server:app --host 127.0.0.1 --port 8110
+
+# Bound to loopback: the only way in is the tunnel, so the box stays unreachable
+# from the LAN even if a firewall rule is ever wrong.
+
+Restart=always
+RestartSec=5
+# It should come back before anyone has to be told it went away. Alerting is for
+# the case where coming back does not help.
+
+# ProtectHome=yes makes /home invisible to this process, which turns "do not
+# give the bot your personal Claude setup" from a convention into something the
+# kernel enforces. /var/lib is outside /home, so the bot's own state is fine.
+ProtectHome=yes
+ProtectSystem=full
+NoNewPrivileges=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/comprobantes-asus
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=comprobantes-asus
+
+[Install]
+WantedBy=multi-user.target

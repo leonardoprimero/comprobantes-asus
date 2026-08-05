@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+
+# Generado a partir de prompt.py. No se versiona a propósito: dos copias del
+# mismo prompt es exactamente la deriva contra la que advierte prompt.py.
+# Para regenerarlo:
+#   python3 -c "from prompt import EXTRACTION_PROMPT; open('p_base.txt','w').write(EXTRACTION_PROMPT)"
+p_base.txt
+
+# Resultados de corridas locales: llevan datos de comprobantes de clientes.
+resultado*.csv
+resultado*/
