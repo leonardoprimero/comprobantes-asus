@@ -9,8 +9,12 @@ Three decisions here were settled by measurement, not by argument, on the full
 so each is explained where it lives:
 
   * the receipt is always written to the SAME filename            -> see SPOOL_*
-  * every receipt gets a brand-new session                        -> see RECEIPTS_PER_SESSION
   * the model is pinned rather than inherited                     -> see CLAUDE_MODEL
+
+Y una que no es de costo sino de aislamiento, y por eso no se puede configurar:
+cada comprobante estrena su propia sesión de Claude, siempre. Este endpoint
+atiende a varios clientes; compartir conversación sería dejar que el modelo vea
+el comprobante de uno mientras procesa el del otro.
 """
 
 from __future__ import annotations
@@ -43,12 +47,21 @@ CLAUDE_BIN = os.getenv("CLAUDE_BIN", "/usr/bin/claude")
 # regression can arrive silently on an ordinary Tuesday.
 CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-opus-5").strip()
 
-# One session per receipt. Counter-intuitive but measured: resuming a session
-# appends the previous receipt into the cached prefix, changes it, and forces
-# ~20k tokens to be re-written at 2x. The prompt cache is keyed on content, not
-# on the session, so a *fresh* session reads the same warm prefix at 0.1x.
-#   fresh + warm cache   $0.041      resumed   $0.240
-RECEIPTS_PER_SESSION = int(os.getenv("RECEIPTS_PER_SESSION", "1"))
+# AISLAMIENTO ENTRE CLIENTES. Una sesión nueva por comprobante, SIEMPRE, y por
+# eso no es configurable.
+#
+# Este servicio atiende a varios clientes por el mismo endpoint. Si dos
+# comprobantes compartieran una conversación de Claude, el modelo vería el
+# comprobante del cliente anterior mientras procesa el siguiente: los datos de
+# uno podrían aparecer en la extracción del otro. Que eso no pase no puede
+# depender de que una variable de entorno siga bien puesta — tiene que ser
+# imposible de configurar mal.
+#
+# La medición además coincide: reanudar mete el comprobante anterior adentro del
+# prefijo cacheado, lo cambia, y obliga a reescribir ~20k tokens a 2x.
+#   sesión nueva + caché tibia   $0.041      reanudada   $0.240
+# O sea que compartir sesión era más caro Y menos seguro. No había ningún
+# argumento a favor.
 
 CLAUDE_TIMEOUT = int(os.getenv("CLAUDE_TIMEOUT", "180"))
 
@@ -110,8 +123,6 @@ class OcrError(RuntimeError):
 @dataclass
 class State:
     session_id: str | None = None
-    used: int = 0
-    rotations: int = 0
 
     total_ok: int = 0
     total_failed: int = 0
@@ -183,28 +194,14 @@ def _write_receipt(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
-def _claim_session() -> tuple[str, bool]:
-    """Return (session_id, is_first_call_in_this_session)."""
-    if STATE.session_id is None or STATE.used >= RECEIPTS_PER_SESSION:
-        if STATE.session_id is not None:
-            STATE.rotations += 1
-        STATE.session_id = str(uuid.uuid4())
-        STATE.used = 0
-        return STATE.session_id, True
-    return STATE.session_id, False
+def _sesion_nueva() -> str:
+    """Un identificador de conversación nuevo, para este comprobante y nada más.
 
-
-def _burn_session(reason: str) -> None:
-    """Throw the session away after a failure.
-
-    A session that just failed may be in a state that fails again -- an
-    interrupted turn, an unanswered prompt. Carrying it forward turns one bad
-    receipt into a bad afternoon, and a new session costs nothing here.
+    No hay forma de reusar una sesión: es lo que garantiza que el comprobante de
+    un cliente no pueda aparecer en el contexto del siguiente.
     """
-    if STATE.session_id is not None:
-        logger.warning("descartando sesión %s: %s", STATE.session_id, reason)
-    STATE.session_id = None
-    STATE.used = 0
+    STATE.session_id = str(uuid.uuid4())
+    return STATE.session_id
 
 
 def _classify(blob: str) -> str:
@@ -292,7 +289,7 @@ def _normalize(data: dict) -> dict:
     return out
 
 
-def _build_command(session_id: str, is_first: bool, prompt: str) -> list[str]:
+def _build_command(session_id: str, prompt: str) -> list[str]:
     cmd = [
         CLAUDE_BIN,
         "-p",
@@ -309,7 +306,8 @@ def _build_command(session_id: str, is_first: bool, prompt: str) -> list[str]:
         "--append-system-prompt",
         SYSTEM_SUFFIX,
     ]
-    cmd += ["--session-id", session_id] if is_first else ["--resume", session_id]
+    # Siempre --session-id, nunca --resume: cada comprobante estrena conversación.
+    cmd += ["--session-id", session_id]
     if CLAUDE_SETTING_SOURCES:
         cmd += ["--setting-sources", CLAUDE_SETTING_SOURCES]
     if CLAUDE_MODEL:
@@ -386,7 +384,7 @@ def extract(receipt_bytes: bytes, mime_type: str) -> dict:
             try:
                 _write_receipt(target, receipt_bytes)
 
-                session_id, is_first = _claim_session()
+                session_id = _sesion_nueva()
                 prompt = (
                     f"{EXTRACTION_PROMPT}\n\n"
                     f"The receipt to analyze is the file at this exact path:\n{target}\n\n"
@@ -395,18 +393,16 @@ def extract(receipt_bytes: bytes, mime_type: str) -> dict:
 
                 started = time.time()
                 try:
-                    raw, cost = _run_claude(_build_command(session_id, is_first, prompt))
+                    raw, cost = _run_claude(_build_command(session_id, prompt))
                     data = _normalize(_extract_json_object(raw))
                 except OcrError as exc:
                     STATE.total_failed += 1
                     STATE.consecutive_failures += 1
                     STATE.last_error = str(exc)
                     STATE.last_error_kind = exc.kind
-                    _burn_session(exc.kind)
                     logger.error("comprobante FALLÓ (%s): %s", exc.kind, exc)
                     raise
 
-                STATE.used += 1
                 STATE.total_ok += 1
                 STATE.consecutive_failures = 0
                 STATE.last_ok_at = time.time()
@@ -442,11 +438,9 @@ def status() -> dict:
     """
     dias = _dias_hasta_vencimiento()
     return {
-        "session_id": STATE.session_id,
-        "receipts_per_session": RECEIPTS_PER_SESSION,
+        "ultima_sesion": STATE.session_id,
         "auth_dias_restantes": round(dias, 1) if dias is not None else None,
         "auth_avisar_bajo_dias": AUTH_AVISAR_DIAS,
-        "rotations": STATE.rotations,
         "model": CLAUDE_MODEL or "default",
         "total_ok": STATE.total_ok,
         "total_failed": STATE.total_failed,
@@ -454,7 +448,13 @@ def status() -> dict:
         "rejected_busy": STATE.rejected_busy,
         "waiting": STATE.waiting,
         "last_ok_at": STATE.last_ok_at,
-        "last_error": STATE.last_error,
+        # El texto del último error NO sale por acá, y es a propósito: /health es
+        # público (UptimeRobot lo necesita sin clave) y ese texto son los
+        # primeros 300 caracteres de lo que escupió el CLI al fallar, que si
+        # falló a mitad de una extracción puede traer pedazos del comprobante de
+        # un cliente. Afuera va solo la clasificación —auth, timeout, busy—, que
+        # es lo único que hace falta para diagnosticar. El detalle completo queda
+        # en el journal de systemd, que es local y solo lo lee root.
         "last_error_kind": STATE.last_error_kind,
         "last_cost_usd": round(STATE.last_cost_usd, 4),
         "total_cost_usd": round(STATE.total_cost_usd, 4),
