@@ -63,6 +63,9 @@ CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-opus-5").strip()
 # O sea que compartir sesión era más caro Y menos seguro. No había ningún
 # argumento a favor.
 
+# Techo absoluto para un `claude` colgado. Ya NO es lo que decide cuánto puede
+# tardar un comprobante: eso lo decide el presupuesto del llamador, más abajo,
+# que casi siempre es menor. Este queda como último recurso.
 CLAUDE_TIMEOUT = int(os.getenv("CLAUDE_TIMEOUT", "180"))
 
 # Deliberately empty by default. `--setting-sources project` was tried once and
@@ -98,6 +101,37 @@ SPOOL_PDF = "actual.pdf"
 # to use its fallback immediately. Refusing fast is a feature.
 MAX_QUEUE = int(os.getenv("MAX_QUEUE", "3"))
 
+# EL PRESUPUESTO DEL LLAMADOR. Cuánto tiempo tiene un comprobante, en total,
+# desde que entra acá hasta que la respuesta le sirve a alguien.
+#
+# Existe por lo que pasó el 2026-08-07, que no fue una falla: fue un doble pago.
+# Un comprobante tardó 132,4s — el segundo más lento de 154 fue 27,0s. El proxy
+# lo abandonó a los 45s y lo mandó a OpenAI, que lo cobró. Y esta caja siguió
+# trabajando igual: lo terminó a los 132,4s y gastó $0,1172 de suscripción en
+# una respuesta que ya no escuchaba nadie. El que estaba encolado detrás esperó
+# ese mismo rato y corrió la misma suerte. Dos comprobantes, pagados dos veces.
+#
+# MAX_QUEUE no podía evitarlo: la profundidad de cola es un proxy del tiempo de
+# espera, y deja de serlo justo cuando hace falta. Tres comprobantes de 10s son
+# 30 segundos de espera; tres de 130s son seis minutos, y la cola los ve igual.
+# Lo que hay que acotar es el TIEMPO, no la cantidad.
+#
+# TIENE QUE SER MENOR que ASUS_OCR_TIMEOUT del proxy (hoy 45s, en
+# comprobantes-server/app/settings.py). Los 5 segundos de diferencia son para
+# el viaje del comprobante por el túnel, que acá todavía no se contó: el reloj
+# arranca cuando FastAPI ya parseó el cuerpo, y un base64 de 12 MB tarda.
+# Si allá se sube el timeout, acá hay que subir esto.
+PRESUPUESTO_LLAMADOR = float(os.getenv("PRESUPUESTO_LLAMADOR", "40"))
+
+# Cuánto presupuesto tiene que quedar para que valga la pena arrancar.
+#
+# Empezar con 5 segundos disponibles garantiza el peor resultado posible: se
+# gasta la cuota igual y la respuesta llega cuando ya no sirve. Sobre el tráfico
+# real desde el corte la mediana está en ~9s y el percentil 95 en ~17s, así que
+# abajo de 15s arrancar es apostar. Rechazar rápido le cuesta al cliente un
+# comprobante por OpenAI; arrancar y no llegar le cuesta los dos caminos.
+MINIMO_PARA_EMPEZAR = float(os.getenv("MINIMO_PARA_EMPEZAR", "15"))
+
 PDF_MIMES = {"application/pdf"}
 IMAGE_MIMES = {"image/jpeg", "image/jpg", "image/png", "image/webp"}
 
@@ -128,6 +162,11 @@ class State:
     total_failed: int = 0
     consecutive_failures: int = 0
     rejected_busy: int = 0
+    # Rechazos por presupuesto agotado, separados de la cola llena a propósito.
+    # Son síntomas distintos: la cola llena dice "llegan más rápido de lo que
+    # puedo"; esto dice "uno se está tardando demasiado y arrastra a los que
+    # vienen atrás". Mezclarlos habría escondido justo el caso del 07-ago.
+    rejected_no_time: int = 0
     last_ok_at: float | None = None
     last_error: str | None = None
     last_error_kind: str | None = None
@@ -315,14 +354,19 @@ def _build_command(session_id: str, prompt: str) -> list[str]:
     return cmd
 
 
-def _run_claude(cmd: list[str]) -> tuple[str, float]:
-    """Run one extraction. Returns (assistant text, usage cost for this call)."""
+def _run_claude(cmd: list[str], timeout: float) -> tuple[str, float]:
+    """Run one extraction. Returns (assistant text, usage cost for this call).
+
+    El `timeout` lo decide quien llama, con lo que quede del presupuesto: matar
+    la extracción cuando al llamador ya no le sirve deja de gastar cuota en una
+    respuesta que nadie va a recibir.
+    """
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=CLAUDE_TIMEOUT, cwd=str(WORKDIR)
+            cmd, capture_output=True, text=True, timeout=timeout, cwd=str(WORKDIR)
         )
     except subprocess.TimeoutExpired as exc:
-        raise OcrError(f"claude no respondió en {CLAUDE_TIMEOUT}s", kind="timeout") from exc
+        raise OcrError(f"claude no respondió en {timeout:.0f}s", kind="timeout") from exc
     except FileNotFoundError as exc:
         raise OcrError(f"no existe el binario {CLAUDE_BIN!r}", kind="missing_binary") from exc
 
@@ -367,8 +411,17 @@ def extract(receipt_bytes: bytes, mime_type: str) -> dict:
     Calls are serialised. Two reasons, and both are load-bearing: a single named
     session cannot safely be resumed twice at once, and the receipt on disk lives
     under a fixed filename that a concurrent request would overwrite mid-read.
+
+    Y todo lo que pasa acá adentro está acotado por PRESUPUESTO_LLAMADOR: ni la
+    espera del turno ni la extracción pueden estirarse más allá de lo que el que
+    llama va a esperar. Trabajar de más no es gratis — se paga con cuota.
     """
     _ensure_dirs()
+
+    # El reloj del comprobante arranca acá y no se reinicia. Esperar el turno y
+    # extraer salen del MISMO presupuesto: al que llama no le importa en cuál de
+    # las dos se le fue el tiempo, le importa cuándo tiene la respuesta.
+    vence = time.time() + PRESUPUESTO_LLAMADOR
 
     # Refuse rather than queue past the caller's patience. A 503 sends it to its
     # fallback in milliseconds; a silent wait sends it to a timeout in a minute.
@@ -379,7 +432,39 @@ def extract(receipt_bytes: bytes, mime_type: str) -> dict:
         STATE.waiting += 1
 
     try:
-        with STATE.run_lock:
+        # Esperar el turno, pero nunca más de lo que queda de presupuesto.
+        #
+        # El max(0.0, ...) no es decorativo: acquire() interpreta un timeout
+        # negativo como espera INFINITA, así que un presupuesto ya vencido —el
+        # caso exacto que este cambio viene a arreglar— habría hecho justo lo
+        # contrario de lo que dice el nombre.
+        if not STATE.run_lock.acquire(timeout=max(0.0, vence - time.time())):
+            with STATE.counter_lock:
+                STATE.rejected_no_time += 1
+            raise OcrError(
+                f"no llegué a atenderlo dentro de {PRESUPUESTO_LLAMADOR:.0f}s de espera",
+                kind="busy",
+            )
+        try:
+            # Llegó el turno, pero puede haber llegado tarde. Arrancar ahora con
+            # menos de MINIMO_PARA_EMPEZAR es gastar cuota para llegar tarde
+            # igual: el llamador se va a haber ido a OpenAI y el comprobante lo
+            # va a terminar pagando dos veces. Eso es exactamente lo que pasó el
+            # 07-ago y es lo único que esta guarda existe para impedir.
+            restante = vence - time.time()
+            if restante < MINIMO_PARA_EMPEZAR:
+                with STATE.counter_lock:
+                    STATE.rejected_no_time += 1
+                logger.warning(
+                    "rechazado sin empezar: quedaban %.1fs de presupuesto (mínimo %.0fs). "
+                    "Se va por el camino pago sin gastar cuota acá.",
+                    restante, MINIMO_PARA_EMPEZAR,
+                )
+                raise OcrError(
+                    f"quedaban {restante:.1f}s de presupuesto, no alcanza para empezar",
+                    kind="busy",
+                )
+
             target = spool_path_for(mime_type)
             try:
                 _write_receipt(target, receipt_bytes)
@@ -392,8 +477,16 @@ def extract(receipt_bytes: bytes, mime_type: str) -> dict:
                 )
 
                 started = time.time()
+                # Lo que quede del presupuesto, con CLAUDE_TIMEOUT de techo. Es
+                # la mitad del arreglo que la otra guarda no puede cubrir: la de
+                # arriba impide EMPEZAR tarde, esta impide SEGUIR trabajando
+                # cuando el llamador ya se fue. Sin esta, el comprobante de
+                # 132,4s se habría gastado la cuota igual.
                 try:
-                    raw, cost = _run_claude(_build_command(session_id, prompt))
+                    raw, cost = _run_claude(
+                        _build_command(session_id, prompt),
+                        timeout=min(float(CLAUDE_TIMEOUT), max(1.0, vence - time.time())),
+                    )
                     data = _normalize(_extract_json_object(raw))
                 except OcrError as exc:
                     STATE.total_failed += 1
@@ -423,6 +516,11 @@ def extract(receipt_bytes: bytes, mime_type: str) -> dict:
                 # The receipt leaves the disk whether or not the read succeeded.
                 target.unlink(missing_ok=True)
                 target.with_suffix(target.suffix + ".part").unlink(missing_ok=True)
+        finally:
+            # El turno se suelta pase lo que pase. Con `with` esto era gratis;
+            # al pasar a acquire(timeout=...) hay que soltarlo a mano, y si se
+            # escapa una sola rama el servicio queda mudo para siempre.
+            STATE.run_lock.release()
     finally:
         with STATE.counter_lock:
             STATE.waiting -= 1
@@ -446,6 +544,11 @@ def status() -> dict:
         "total_failed": STATE.total_failed,
         "consecutive_failures": STATE.consecutive_failures,
         "rejected_busy": STATE.rejected_busy,
+        # Si esto sube, hay comprobantes yéndose al camino pago por lentitud
+        # nuestra. Es el número que el 07-ago no existía y que habría mostrado
+        # el problema el mismo día en vez de una semana después.
+        "rejected_no_time": STATE.rejected_no_time,
+        "presupuesto_llamador_s": PRESUPUESTO_LLAMADOR,
         "waiting": STATE.waiting,
         "last_ok_at": STATE.last_ok_at,
         # El texto del último error NO sale por acá, y es a propósito: /health es
